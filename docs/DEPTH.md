@@ -14,7 +14,8 @@
 | M4 | `case_history_recall` | 历史跟台共现召回、IPS 展示位置纠偏与动态填充掩码批不变推理 | `src/surgical_kit_recall/case_history_recall/service.py` | `tests/test_case_history_recall.py` |
 | M5 | `license_ban_enforcer` | 注册证停售显式优先级裁决、冲突明细记录、左闭右开生效窗重叠检测与效期校验 | `src/surgical_kit_recall/license_ban_enforcer/service.py` | `tests/test_license_ban_enforcer.py` |
 | M6 | `kit_rank_fuser` | 三路异构 RRF+分位数融合、停售硬拦截、温度缩放校准与 OOD 显式拒识 | `src/surgical_kit_recall/kit_rank_fuser/service.py` | `tests/test_kit_rank_fuser.py` |
-| M7 | `sterile_dispatch_log` | 绑定停售快照哈希的 SQLite WAL 无菌配包台账、原子 JSON 凭证导出与防篡改核验 | `src/surgical_kit_recall/sterile_dispatch_log/service.py` | `tests/test_sterile_dispatch_log.py` |
+| M7 | `sterile_dispatch_log` | 绑定停售快照哈希的 SQLite WAL 无菌配包台账、原子 JSON 凭证导出与防篡改核验、派单幂等重放 | `src/surgical_kit_recall/sterile_dispatch_log/service.py` | `tests/test_sterile_dispatch_log.py` |
+| M8 | `tray_pool_scheduler` | 灭菌周转窗复用托盘档期容量约束、术前撤单释盘留证、急诊裁定收回/改配与可核验凭证 | `src/surgical_kit_recall/tray_pool_scheduler/service.py` | `tests/test_tray_pool_scheduler.py` |
 
 ## 工程风险点（TRAP）映射
 
@@ -28,8 +29,13 @@
 | TRAP-50 | 异构通道尺度失衡与历史位置偏差 | `_rank_based_channel_scores` 采用 RRF 与分位数秩融合保证 1000 倍尺度不变；M4 同步使用 IPS 权重纠偏位置展示偏差 | `src/surgical_kit_recall/kit_rank_fuser/service.py:115` | `tests/test_kit_rank_fuser.py::TestKitRankFuser::test_trap50_scaling_single_channel_by_1000x_preserves_fused_ranking` |
 | TRAP-53 | 批推理填充污染导致样本间串扰 | `_infer_single_masked` 与 `recall_batch` 采用显式有效长度掩码截断填充槽位，保证单条与混长 batch=8 输出误差低于 `1e-9` | `src/surgical_kit_recall/case_history_recall/service.py:115` | `tests/test_case_history_recall.py::TestCaseHistoryRecall::test_trap53_batch_invariance_single_vs_mixed_length_batch_eight` |
 | TRAP-54 | 图谱拓扑环依赖与过期缓存命中 | `validate_stage_dag` 基于 Kahn 算法拒绝环状阶段依赖；缓存键纳入 `ban_snapshot_hash` 与图超参哈希，变更即时失效 | `src/surgical_kit_recall/tray_compat_graph/service.py:20` | `tests/test_tray_compat_graph.py::TestTrayCompatGraph::test_trap54_ban_snapshot_change_invalidates_stale_graph_cache` |
+| TRAP-61 | 同窗并发争抢托盘超发 | 台账写入、幂等映射与锁台插入共处 `SterileVault` 互斥事务临界区，占用清点与插入原子完成，达可周转套数即整体回滚；`UNIQUE(dispatch_id, tray_group)` 兜底防二次锁盘 | `src/surgical_kit_recall/dispatch_workflow.py:124` | `tests/test_tray_pool_scheduler.py::TestTrayPoolScheduler::test_concurrent_orders_never_exceed_turnover_capacity` |
+| TRAP-62 | 同单重发/批表重导重复落账 | `(idempotency_key, request_fingerprint)` 主键映射首笔配包，命中即重放原凭证路径，事务内二次校验防并发竞态，败者清理孤儿凭证文件 | `src/surgical_kit_recall/sterile_dispatch_log/service.py:134` | `tests/test_tray_pool_scheduler.py::TestTrayPoolScheduler::test_concurrent_resend_of_same_order_yields_single_dispatch_and_lock` |
+| TRAP-63 | 撤单后凭证被改写或名额不回归 | 撤单凭证独立原子落盘并绑定 SHA-256，原配包凭证只读留存；锁置 `RELEASED` 同事务回写凭证摘要，名额即时回归；撤单按 `dispatch_id` 唯一幂等 | `src/surgical_kit_recall/tray_pool_scheduler/service.py:269` | `tests/test_tray_pool_scheduler.py::TestTrayPoolScheduler::test_cancel_releases_lock_keeps_original_receipt_and_returns_capacity` |
+| TRAP-64 | 急诊抢盘无据可依或裁定不可核验 | 依据撤单凭证完整性核验与实物交接标志裁定 `RECLAIM_ELECTIVE` / `EMERGENCY_REPLAN`，收回即同事务预留 `EMGRES-` 急诊锁并供正式发包收养；裁定凭证落盘可经 `verify_ruling` 独立核验 | `src/surgical_kit_recall/tray_pool_scheduler/service.py:494` | `tests/test_tray_pool_scheduler.py::TestTrayPoolScheduler::test_emergency_reclaims_elective_when_voucher_complete_and_no_handover` |
 
 ## 端到端与运维验证
 
 - **端到端工作流测试**：`tests/test_e2e_workflow.py` 覆盖混合 CSV 批处理、新版停售规则触发图谱缓存失效、配置覆盖重算摘要、真实 HTTP 端点通信与 CLI 命令执行。
 - **数据完整性审计**：M7 对每一笔配包记录同步维护 SQLite WAL 记录与磁盘原子 JSON 凭证，任意手工修改凭证内容均可被 `verify_receipt` 识别。
+- **档期与裁定验证**：`tests/test_tray_pool_scheduler.py` 覆盖多线程同窗争抢不超发、同单并发重发收敛单台账单锁、批表重复导入幂等、撤单释盘后原凭证可核验且名额回归、急诊裁定四象限（凭证完整性 × 实物交接）与裁定/撤单凭证篡改检出。

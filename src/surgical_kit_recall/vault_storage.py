@@ -47,6 +47,62 @@ ON sterile_dispatches(order_id, dispatched_utc);
 
 CREATE INDEX IF NOT EXISTS idx_dispatches_ban_hash
 ON sterile_dispatches(ban_snapshot_hash);
+
+CREATE TABLE IF NOT EXISTS dispatch_idempotency (
+    idempotency_key TEXT NOT NULL,
+    request_fingerprint TEXT NOT NULL,
+    dispatch_id TEXT NOT NULL,
+    created_utc TEXT NOT NULL,
+    PRIMARY KEY (idempotency_key, request_fingerprint)
+);
+
+CREATE TABLE IF NOT EXISTS tray_locks (
+    lock_id TEXT PRIMARY KEY,
+    dispatch_id TEXT NOT NULL,
+    order_id TEXT NOT NULL,
+    tray_group TEXT NOT NULL,
+    window_key TEXT NOT NULL,
+    status TEXT NOT NULL,
+    handover_started INTEGER NOT NULL DEFAULT 0,
+    locked_utc TEXT NOT NULL,
+    released_utc TEXT,
+    release_reason TEXT NOT NULL DEFAULT '',
+    release_voucher_sha256 TEXT NOT NULL DEFAULT '',
+    UNIQUE (dispatch_id, tray_group)
+);
+
+CREATE INDEX IF NOT EXISTS idx_tray_locks_window
+ON tray_locks(window_key, tray_group, status);
+
+CREATE INDEX IF NOT EXISTS idx_tray_locks_order
+ON tray_locks(order_id, window_key, status);
+
+CREATE TABLE IF NOT EXISTS dispatch_cancellations (
+    cancel_id TEXT PRIMARY KEY,
+    dispatch_id TEXT NOT NULL UNIQUE,
+    order_id TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    cancelled_by TEXT NOT NULL,
+    voucher_path TEXT NOT NULL,
+    voucher_sha256 TEXT NOT NULL,
+    cancelled_utc TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS emergency_rulings (
+    ruling_id TEXT PRIMARY KEY,
+    emergency_order_id TEXT NOT NULL,
+    elective_dispatch_id TEXT NOT NULL,
+    elective_order_id TEXT NOT NULL,
+    tray_group TEXT NOT NULL,
+    window_key TEXT NOT NULL,
+    voucher_complete INTEGER NOT NULL,
+    handover_started INTEGER NOT NULL,
+    decision TEXT NOT NULL,
+    rationale TEXT NOT NULL,
+    ruling_path TEXT NOT NULL,
+    ruling_sha256 TEXT NOT NULL,
+    ruled_utc TEXT NOT NULL
+);
 """
 
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 import uuid
 from pathlib import Path
 from typing import Any
@@ -12,6 +13,7 @@ from surgical_kit_recall.license_ban_enforcer import LicenseBanSnapshot
 from surgical_kit_recall.sterile_dispatch_log.schemas import (
     DispatchLedgerAudit,
     DispatchReceiptVerification,
+    PreparedDispatch,
     SterileDispatchEntry,
 )
 from surgical_kit_recall.vault_storage import (
@@ -22,6 +24,11 @@ from surgical_kit_recall.vault_storage import (
 )
 
 
+def dispatch_fingerprint(plan: FusedKitPlan) -> str:
+    """对融合配包计划计算请求指纹，作为派单幂等键的业务内容维度。"""
+    return canonical_sha256({"order_id": plan.order_id, "plan": plan.to_dict()})
+
+
 class SterileDispatchLogService:
     """持久化每次跟台配包结果、固化停售快照哈希并原子导出无菌配包 JSON 凭证。"""
 
@@ -30,19 +37,20 @@ class SterileDispatchLogService:
         self.export_dir = Path(export_dir)
         self.export_dir.mkdir(parents=True, exist_ok=True)
 
-    def record_dispatch(
+    def prepare_dispatch(
         self,
         plan: FusedKitPlan,
         ban_snapshot: LicenseBanSnapshot,
         packer_name: str = "center_packer",
-    ) -> SterileDispatchEntry:
-        """将配包计划写入 SQLite 台账并原子落盘 JSON 凭证，严格校验停售快照哈希绑定。"""
+        dispatch_id: str | None = None,
+    ) -> PreparedDispatch:
+        """校验停售快照绑定并原子落盘 JSON 凭证，返回待入库的配包记录（不写台账）。"""
         if plan.ban_snapshot_hash != ban_snapshot.snapshot_hash:
             raise ValueError(
                 f"BAN_SNAPSHOT_HASH_MISMATCH:{plan.ban_snapshot_hash}!={ban_snapshot.snapshot_hash}"
             )
 
-        dispatch_id = f"DSP-{uuid.uuid4().hex[:12].upper()}"
+        final_dispatch_id = dispatch_id or f"DSP-{uuid.uuid4().hex[:12].upper()}"
         dispatched_utc = utc_iso_now()
         body_payload: dict[str, Any] = {
             "packer_name": packer_name.strip() or "center_packer",
@@ -58,7 +66,7 @@ class SterileDispatchLogService:
         receipt_sha = canonical_sha256(body_payload)
 
         envelope = {
-            "dispatch_id": dispatch_id,
+            "dispatch_id": final_dispatch_id,
             "order_id": plan.order_id,
             "hospital_code": plan.hospital_code,
             "surgery_date": plan.surgery_date,
@@ -69,39 +77,11 @@ class SterileDispatchLogService:
             "dispatched_utc": dispatched_utc,
             "payload": body_payload,
         }
-        out_file = self.export_dir / f"{plan.surgery_date}_{plan.order_id}_{dispatch_id}.json"
+        out_file = self.export_dir / f"{plan.surgery_date}_{plan.order_id}_{final_dispatch_id}.json"
         written_path = atomic_export_json(out_file, envelope)
 
-        with self.vault.transaction() as conn:
-            conn.execute(
-                """
-                INSERT INTO sterile_dispatches
-                (dispatch_id, order_id, hospital_code, surgery_date,
-                 ban_snapshot_hash, ban_policy_version, fusion_config_digest,
-                 ood_rejected, approved_count, blocked_count,
-                 receipt_path, receipt_sha256, payload_json, dispatched_utc)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    dispatch_id,
-                    plan.order_id,
-                    plan.hospital_code,
-                    plan.surgery_date,
-                    plan.ban_snapshot_hash,
-                    plan.ban_policy_version,
-                    plan.fusion_config_digest,
-                    1 if plan.ood_rejected else 0,
-                    len(plan.approved_items),
-                    len(plan.blocked_items),
-                    str(written_path),
-                    receipt_sha,
-                    json.dumps(body_payload, ensure_ascii=False),
-                    dispatched_utc,
-                ),
-            )
-
-        return SterileDispatchEntry(
-            dispatch_id=dispatch_id,
+        return PreparedDispatch(
+            dispatch_id=final_dispatch_id,
             order_id=plan.order_id,
             hospital_code=plan.hospital_code,
             surgery_date=plan.surgery_date,
@@ -116,6 +96,148 @@ class SterileDispatchLogService:
             payload=body_payload,
             dispatched_utc=dispatched_utc,
         )
+
+    def find_by_idempotency(
+        self,
+        idempotency_key: str,
+        request_fingerprint: str,
+    ) -> SterileDispatchEntry | None:
+        """按幂等键与请求指纹查询既有配包台账，命中即视为同单重发。"""
+        row = self.vault.fetch_one(
+            """
+            SELECT d.* FROM dispatch_idempotency i
+            JOIN sterile_dispatches d ON d.dispatch_id = i.dispatch_id
+            WHERE i.idempotency_key = ? AND i.request_fingerprint = ?
+            """,
+            (idempotency_key.strip(), request_fingerprint.strip()),
+        )
+        return self._row_to_entry(row) if row is not None else None
+
+    def _entry_from_prepared(self, prepared: PreparedDispatch) -> SterileDispatchEntry:
+        return SterileDispatchEntry(
+            dispatch_id=prepared.dispatch_id,
+            order_id=prepared.order_id,
+            hospital_code=prepared.hospital_code,
+            surgery_date=prepared.surgery_date,
+            ban_snapshot_hash=prepared.ban_snapshot_hash,
+            ban_policy_version=prepared.ban_policy_version,
+            fusion_config_digest=prepared.fusion_config_digest,
+            ood_rejected=prepared.ood_rejected,
+            approved_count=prepared.approved_count,
+            blocked_count=prepared.blocked_count,
+            receipt_path=prepared.receipt_path,
+            receipt_sha256=prepared.receipt_sha256,
+            payload=prepared.payload,
+            dispatched_utc=prepared.dispatched_utc,
+        )
+
+    def insert_prepared(
+        self,
+        conn: sqlite3.Connection,
+        prepared: PreparedDispatch,
+        idempotency_key: str,
+        request_fingerprint: str,
+    ) -> tuple[SterileDispatchEntry, bool]:
+        """在调用方提供的事务连接内写入台账与幂等映射；同键同指纹命中时直接重放既有记录。"""
+        key = idempotency_key.strip()
+        fingerprint = request_fingerprint.strip()
+        hit = conn.execute(
+            """
+            SELECT d.* FROM dispatch_idempotency i
+            JOIN sterile_dispatches d ON d.dispatch_id = i.dispatch_id
+            WHERE i.idempotency_key = ? AND i.request_fingerprint = ?
+            """,
+            (key, fingerprint),
+        ).fetchone()
+        if hit is not None:
+            return self._row_to_entry(dict(hit)), True
+
+        conn.execute(
+            """
+            INSERT INTO sterile_dispatches
+            (dispatch_id, order_id, hospital_code, surgery_date,
+             ban_snapshot_hash, ban_policy_version, fusion_config_digest,
+             ood_rejected, approved_count, blocked_count,
+             receipt_path, receipt_sha256, payload_json, dispatched_utc)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                prepared.dispatch_id,
+                prepared.order_id,
+                prepared.hospital_code,
+                prepared.surgery_date,
+                prepared.ban_snapshot_hash,
+                prepared.ban_policy_version,
+                prepared.fusion_config_digest,
+                1 if prepared.ood_rejected else 0,
+                prepared.approved_count,
+                prepared.blocked_count,
+                prepared.receipt_path,
+                prepared.receipt_sha256,
+                json.dumps(prepared.payload, ensure_ascii=False),
+                prepared.dispatched_utc,
+            ),
+        )
+        conn.execute(
+            """
+            INSERT INTO dispatch_idempotency
+            (idempotency_key, request_fingerprint, dispatch_id, created_utc)
+            VALUES (?, ?, ?, ?)
+            """,
+            (key, fingerprint, prepared.dispatch_id, utc_iso_now()),
+        )
+        return self._entry_from_prepared(prepared), False
+
+    @staticmethod
+    def _cleanup_orphan_receipt(receipt_path: str) -> None:
+        """清理事务回滚或幂等重放后未被台账引用的孤儿凭证文件。"""
+        try:
+            Path(receipt_path).unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    def record_dispatch_idempotent(
+        self,
+        plan: FusedKitPlan,
+        ban_snapshot: LicenseBanSnapshot,
+        packer_name: str = "center_packer",
+        idempotency_key: str | None = None,
+        request_fingerprint: str | None = None,
+    ) -> tuple[SterileDispatchEntry, bool]:
+        """幂等落账：同单同内容重发直接返回首笔台账与凭证，不重复写库也不改写原凭证文件。"""
+        key = (idempotency_key or plan.order_id).strip()
+        fingerprint = (request_fingerprint or dispatch_fingerprint(plan)).strip()
+
+        existing = self.find_by_idempotency(key, fingerprint)
+        if existing is not None:
+            return existing, True
+
+        prepared = self.prepare_dispatch(plan, ban_snapshot, packer_name=packer_name)
+        replayed = False
+        try:
+            with self.vault.transaction() as conn:
+                entry, replayed = self.insert_prepared(conn, prepared, key, fingerprint)
+        except Exception:
+            self._cleanup_orphan_receipt(prepared.receipt_path)
+            raise
+        if replayed:
+            # 并发下同键同指纹已被其他线程抢先落账，本次写出的凭证文件无人引用，原凭证保持原样
+            self._cleanup_orphan_receipt(prepared.receipt_path)
+        return entry, replayed
+
+    def record_dispatch(
+        self,
+        plan: FusedKitPlan,
+        ban_snapshot: LicenseBanSnapshot,
+        packer_name: str = "center_packer",
+    ) -> SterileDispatchEntry:
+        """将配包计划写入 SQLite 台账并原子落盘 JSON 凭证（幂等键默认取申请单号）。"""
+        entry, _replayed = self.record_dispatch_idempotent(
+            plan,
+            ban_snapshot,
+            packer_name=packer_name,
+        )
+        return entry
 
     def _row_to_entry(self, row: dict[str, Any]) -> SterileDispatchEntry:
         return SterileDispatchEntry(

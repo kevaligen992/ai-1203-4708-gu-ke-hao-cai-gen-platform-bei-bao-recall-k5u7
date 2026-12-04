@@ -13,9 +13,16 @@ from surgical_kit_recall.implant_spec_recall import (
 )
 from surgical_kit_recall.kit_rank_fuser import KitRankFuser
 from surgical_kit_recall.license_ban_enforcer import LicenseBanEnforcer, LicenseBanSnapshot
-from surgical_kit_recall.sterile_dispatch_log import SterileDispatchLogService
+from surgical_kit_recall.sterile_dispatch_log import (
+    SterileDispatchLogService,
+    dispatch_fingerprint,
+)
 from surgical_kit_recall.surgery_order_intake import SurgeryOrderIntakeService, SurgicalOrder
 from surgical_kit_recall.tray_compat_graph import TrayCompatGraphService
+from surgical_kit_recall.tray_pool_scheduler import (
+    TrayPoolExhausted,
+    TrayPoolScheduler,
+)
 from surgical_kit_recall.vault_storage import SterileVault
 
 
@@ -38,6 +45,7 @@ class SurgicalKitWorkflow:
         ban_policy_path: str | Path | None = None,
         fusion_cfg_path: str | Path | None = None,
         initial_bans_path: str | Path | None = None,
+        tray_pool_path: str | Path | None = None,
     ) -> None:
         self.ban_policy = (
             _read_json_file(ban_policy_path, {}) if ban_policy_path else {}
@@ -66,6 +74,10 @@ class SurgicalKitWorkflow:
             fusion_cfg=self.fusion_cfg,
         )
         self.dispatch_log = SterileDispatchLogService(self.vault, export_dir)
+        tray_pool_cfg = (
+            _read_json_file(tray_pool_path, None) if tray_pool_path else None
+        )
+        self.tray_pool = TrayPoolScheduler(self.vault, export_dir, tray_pool_cfg)
 
         if self.ban_enforcer.latest_snapshot() is None:
             initial_rules = (
@@ -109,6 +121,49 @@ class SurgicalKitWorkflow:
             "fusion_config_digest": self.rank_fuser.config_digest,
         }
 
+    def _dispatch_with_tray_locks(
+        self,
+        plan: Any,
+        snapshot: LicenseBanSnapshot,
+        packer_name: str,
+    ) -> tuple[Any, bool, list[dict[str, Any]]]:
+        """幂等落账与托盘锁台联合事务：同单重发直接重放，新单在单一事务内落账并锁盘。
+
+        - 幂等键取申请单号、请求指纹取计划内容哈希；命中即返回首笔台账，不重复落账也不二次锁盘。
+        - 新单的台账写入、幂等映射与托盘锁插入处于同一事务临界区，托盘耗尽即整体回滚，不占名额。
+        """
+        key = plan.order_id
+        fingerprint = dispatch_fingerprint(plan)
+        existing = self.dispatch_log.find_by_idempotency(key, fingerprint)
+        if existing is not None:
+            locks = self.tray_pool.locks_for_dispatch(existing.dispatch_id)
+            return existing, True, [lock.to_dict() for lock in locks]
+
+        prepared = self.dispatch_log.prepare_dispatch(plan, snapshot, packer_name=packer_name)
+        tray_groups = sorted({item.tray_group for item in plan.approved_items if item.tray_group})
+        window_key = self.tray_pool.window_key_for(plan.surgery_date)
+        replayed = False
+        locks: list[dict[str, Any]] = []
+        try:
+            with self.vault.transaction() as conn:
+                entry, replayed = self.dispatch_log.insert_prepared(conn, prepared, key, fingerprint)
+                if not replayed and tray_groups:
+                    acquired = self.tray_pool.acquire_locks(
+                        conn,
+                        dispatch_id=entry.dispatch_id,
+                        order_id=plan.order_id,
+                        tray_groups=tray_groups,
+                        window_key=window_key,
+                    )
+                    locks = [lock.to_dict() for lock in acquired]
+        except Exception:
+            self.dispatch_log._cleanup_orphan_receipt(prepared.receipt_path)
+            raise
+        if replayed:
+            self.dispatch_log._cleanup_orphan_receipt(prepared.receipt_path)
+            locks = [lock.to_dict() for lock in self.tray_pool.locks_for_dispatch(entry.dispatch_id)]
+        return entry, replayed, locks
+
     def plan_single_order(
         self,
         order: SurgicalOrder,
@@ -128,11 +183,16 @@ class SurgicalKitWorkflow:
             history_resp=history_resp,
             ban_snapshot=snapshot,
         )
-        dispatch_entry = (
-            self.dispatch_log.record_dispatch(plan, snapshot, packer_name=packer_name)
-            if persist_receipt
-            else None
-        )
+        dispatch_payload: dict[str, Any] | None = None
+        tray_pool_info: dict[str, Any] | None = None
+        if persist_receipt:
+            try:
+                entry, replayed, locks = self._dispatch_with_tray_locks(plan, snapshot, packer_name)
+                dispatch_payload = dict(entry.to_dict())
+                dispatch_payload["idempotent_replay"] = replayed
+                tray_pool_info = {"status": "LOCKED" if locks else "NO_TRAY_REQUIRED", "locks": locks}
+            except TrayPoolExhausted as exc:
+                tray_pool_info = {"status": "TRAY_POOL_EXHAUSTED", **exc.to_dict()}
         return {
             "order": order.to_dict(),
             "channels": {
@@ -141,7 +201,8 @@ class SurgicalKitWorkflow:
                 "history": history_resp.to_dict(),
             },
             "plan": plan.to_dict(),
-            "dispatch": dispatch_entry.to_dict() if dispatch_entry is not None else None,
+            "dispatch": dispatch_payload,
+            "tray_pool": tray_pool_info,
         }
 
     def process_order_records(
@@ -169,20 +230,40 @@ class SurgicalKitWorkflow:
                 history_resp=hist_resp,
                 ban_snapshot=snapshot,
             )
-            entry = self.dispatch_log.record_dispatch(plan, snapshot, packer_name=packer_name)
-            dispatched_plans.append(
-                {
-                    "order_id": order.order_id,
-                    "requested_sku": order.requested_sku,
-                    "status": plan.status,
-                    "ood_rejected": plan.ood_rejected,
-                    "approved_skus": [item.sku_code for item in plan.approved_items],
-                    "blocked_skus": [item.sku_code for item in plan.blocked_items],
-                    "dispatch_id": entry.dispatch_id,
-                    "receipt_path": entry.receipt_path,
-                    "ban_snapshot_hash": plan.ban_snapshot_hash,
-                }
-            )
+            try:
+                entry, replayed, locks = self._dispatch_with_tray_locks(plan, snapshot, packer_name)
+                dispatched_plans.append(
+                    {
+                        "order_id": order.order_id,
+                        "requested_sku": order.requested_sku,
+                        "status": plan.status,
+                        "ood_rejected": plan.ood_rejected,
+                        "approved_skus": [item.sku_code for item in plan.approved_items],
+                        "blocked_skus": [item.sku_code for item in plan.blocked_items],
+                        "dispatch_id": entry.dispatch_id,
+                        "receipt_path": entry.receipt_path,
+                        "ban_snapshot_hash": plan.ban_snapshot_hash,
+                        "idempotent_replay": replayed,
+                        "tray_locks": locks,
+                    }
+                )
+            except TrayPoolExhausted as exc:
+                dispatched_plans.append(
+                    {
+                        "order_id": order.order_id,
+                        "requested_sku": order.requested_sku,
+                        "status": "TRAY_POOL_EXHAUSTED",
+                        "ood_rejected": plan.ood_rejected,
+                        "approved_skus": [item.sku_code for item in plan.approved_items],
+                        "blocked_skus": [item.sku_code for item in plan.blocked_items],
+                        "dispatch_id": None,
+                        "receipt_path": None,
+                        "ban_snapshot_hash": plan.ban_snapshot_hash,
+                        "idempotent_replay": False,
+                        "tray_locks": [],
+                        "tray_pool_error": exc.to_dict(),
+                    }
+                )
 
         eval_summary = (
             evaluate_spec_recall_batch(spec_responses, ground_truth_skus).to_dict()
@@ -211,10 +292,83 @@ class SurgicalKitWorkflow:
         rows = self.intake.load_csv_rows(csv_path)
         return self.process_order_records(rows, packer_name=packer_name)
 
+    def tray_pool_status(
+        self,
+        window_key: str | None = None,
+        tray_group: str | None = None,
+    ) -> dict[str, Any]:
+        """查询灭菌周转窗内复用托盘档期：可周转套数、占用锁与可用名额。"""
+        statuses = self.tray_pool.pool_status(window_key=window_key, tray_group=tray_group)
+        return {
+            "pool_version": self.tray_pool.pool_version,
+            "windows": [status.to_dict() for status in statuses],
+        }
+
+    def cancel_dispatch(
+        self,
+        dispatch_id: str | None = None,
+        order_id: str | None = None,
+        reason: str = "",
+        cancelled_by: str = "or_scheduler",
+    ) -> dict[str, Any]:
+        """术前撤单释盘：原配包凭证原样留存，锁标释放态，名额回归排台。"""
+        voucher, replayed = self.tray_pool.cancel_dispatch(
+            self.dispatch_log,
+            dispatch_id=dispatch_id,
+            order_id=order_id,
+            reason=reason,
+            cancelled_by=cancelled_by,
+        )
+        verification = self.tray_pool.verify_cancellation(voucher.dispatch_id)
+        receipt_check = self.dispatch_log.verify_receipt(voucher.dispatch_id)
+        return {
+            "cancellation": voucher.to_dict(),
+            "idempotent_replay": replayed,
+            "voucher_verification": verification.to_dict(),
+            "original_receipt_intact": receipt_check.valid,
+            "pool": [
+                status.to_dict()
+                for status in self.tray_pool.pool_status(
+                    tray_group=None,
+                    window_key=None,
+                )
+                if any(lock.dispatch_id == voucher.dispatch_id for lock in status.locks)
+            ],
+        }
+
+    def adjudicate_emergency(
+        self,
+        emergency_order_id: str,
+        tray_group: str,
+        window_key: str,
+        elective_dispatch_id: str | None = None,
+        cancellation_voucher: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """急诊开台前裁定：收回择期占用或令急诊改配，并输出可核验裁定凭证。"""
+        ruling = self.tray_pool.adjudicate_emergency(
+            emergency_order_id=emergency_order_id,
+            tray_group=tray_group,
+            window_key=window_key,
+            elective_dispatch_id=elective_dispatch_id,
+            cancellation_voucher=cancellation_voucher,
+        )
+        verification = self.tray_pool.verify_ruling(ruling.ruling_id)
+        return {
+            "ruling": ruling.to_dict(),
+            "verification": verification.to_dict(),
+            "pool": [
+                status.to_dict()
+                for status in self.tray_pool.pool_status(window_key=window_key, tray_group=tray_group)
+            ],
+        }
+
     def runtime_probe(self) -> dict[str, Any]:
         """返回服务运行状态探针，含 WAL 模式、停售快照哈希与台账统计。"""
         snap = self.current_ban_snapshot()
         audit = self.dispatch_log.audit_ledger()
+        active_locks = sum(
+            status.locked_count for status in self.tray_pool.pool_status()
+        )
         return {
             "status": "healthy",
             "sqlite_journal": self.vault.journal_mode(),
@@ -225,4 +379,5 @@ class SurgicalKitWorkflow:
             "fusion_config_digest": self.rank_fuser.config_digest,
             "total_dispatches": audit.total_dispatches,
             "broken_receipts": audit.broken_receipts,
+            "active_tray_locks": active_locks,
         }

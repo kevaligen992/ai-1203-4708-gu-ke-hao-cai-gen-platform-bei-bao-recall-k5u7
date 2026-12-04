@@ -19,6 +19,7 @@ def _construct_workflow(args: argparse.Namespace) -> SurgicalKitWorkflow:
     export_dir = args.export_dir or os.environ.get("KIT_EXPORT_DIR", "var/dispatch_receipts")
     ban_policy = args.ban_policy or os.environ.get("KIT_BAN_POLICY_PATH", "configs/ban_policy.json")
     fusion_cfg = args.fusion_cfg or os.environ.get("KIT_FUSION_CFG_PATH", "configs/fusion_calibration.json")
+    tray_pool = args.tray_pool or os.environ.get("KIT_TRAY_POOL_PATH", "configs/tray_pool.json")
     return SurgicalKitWorkflow(
         vault_db=vault_db,
         export_dir=export_dir,
@@ -27,6 +28,7 @@ def _construct_workflow(args: argparse.Namespace) -> SurgicalKitWorkflow:
         ban_policy_path=ban_policy,
         fusion_cfg_path=fusion_cfg,
         initial_bans_path=data_root / "license_bans_2026.json",
+        tray_pool_path=tray_pool if Path(tray_pool).is_file() else None,
     )
 
 
@@ -41,6 +43,7 @@ def create_cli_parser() -> argparse.ArgumentParser:
     parser.add_argument("--data-dir", default="sample_data", help="目录、历史与规则数据目录")
     parser.add_argument("--ban-policy", default="", help="停售策略 JSON 配置文件")
     parser.add_argument("--fusion-cfg", default="", help="融合与校准 JSON 配置文件")
+    parser.add_argument("--tray-pool", default="", help="复用托盘档期池 JSON 配置文件")
 
     subparsers = parser.add_subparsers(dest="action", required=True)
 
@@ -64,6 +67,23 @@ def create_cli_parser() -> argparse.ArgumentParser:
 
     walk = subparsers.add_parser("walkthrough", help="一键运行正常单+前导零+停售拦截+OOD拒识+脏单隔离完整演示")
     walk.add_argument("--packer", default="lead_packer_wang", help="演示配包员标识")
+
+    pool = subparsers.add_parser("tray-pool-status", help="查询灭菌周转窗内复用托盘档期占用与可用名额")
+    pool.add_argument("--window-key", default="", help="灭菌周转窗键（默认取手术日期，如 2026-12-03）")
+    pool.add_argument("--tray-group", default="", help="托盘组编码，如 TRAY-FEMUR-LCP")
+
+    cancel = subparsers.add_parser("cancel-dispatch", help="术前撤单释盘：原凭证留存标释放态，名额回归排台")
+    cancel.add_argument("--dispatch-id", default="", help="配包凭证号（与 --order-id 二选一）")
+    cancel.add_argument("--order-id", default="", help="手术申请单号")
+    cancel.add_argument("--reason", default="PRE_OP_CANCEL", help="撤单原因")
+    cancel.add_argument("--cancelled-by", default="or_scheduler", help="撤单发起人")
+
+    emerg = subparsers.add_parser("adjudicate-emergency", help="急诊开台前裁定：收回择期占用或急诊改配并留可核验凭证")
+    emerg.add_argument("--emergency-order-id", required=True, help="急诊申请单号")
+    emerg.add_argument("--tray-group", required=True, help="争用的托盘组编码")
+    emerg.add_argument("--window-key", required=True, help="灭菌周转窗键（手术日期）")
+    emerg.add_argument("--elective-dispatch-id", default="", help="指定择期配包号（缺省取最早锁台）")
+    emerg.add_argument("--voucher-json", default="", help="随请求出示的撤单凭证 JSON 文件路径")
 
     return parser
 
@@ -116,6 +136,43 @@ def main(argv: Sequence[str] | None = None) -> int:
         csv_file = Path(args.data_dir) / "orthopedic_orders_mixed.csv"
         result = workflow.process_orders_csv(csv_file, packer_name=args.packer)
         _print_json(result)
+        return 0
+
+    if args.action == "tray-pool-status":
+        _print_json(
+            workflow.tray_pool_status(
+                window_key=args.window_key or None,
+                tray_group=args.tray_group or None,
+            )
+        )
+        return 0
+
+    if args.action == "cancel-dispatch":
+        if not args.dispatch_id and not args.order_id:
+            parser.error("cancel-dispatch 需要 --dispatch-id 或 --order-id")
+        _print_json(
+            workflow.cancel_dispatch(
+                dispatch_id=args.dispatch_id or None,
+                order_id=args.order_id or None,
+                reason=args.reason,
+                cancelled_by=args.cancelled_by,
+            )
+        )
+        return 0
+
+    if args.action == "adjudicate-emergency":
+        voucher = None
+        if args.voucher_json:
+            voucher = json.loads(Path(args.voucher_json).read_text(encoding="utf-8"))
+        _print_json(
+            workflow.adjudicate_emergency(
+                emergency_order_id=args.emergency_order_id,
+                tray_group=args.tray_group,
+                window_key=args.window_key,
+                elective_dispatch_id=args.elective_dispatch_id or None,
+                cancellation_voucher=voucher,
+            )
+        )
         return 0
 
     parser.error(f"UNSUPPORTED_ACTION:{args.action}")

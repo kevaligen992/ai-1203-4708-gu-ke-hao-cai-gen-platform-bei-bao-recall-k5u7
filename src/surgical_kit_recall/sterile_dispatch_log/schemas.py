@@ -7,6 +7,26 @@ from typing import Any
 
 
 @dataclass(frozen=True)
+class PreparedDispatch:
+    """已落盘原子 JSON 凭证、待写入台账事务的配包记录（供编排层在单一事务内联合托盘锁写入）。"""
+
+    dispatch_id: str
+    order_id: str
+    hospital_code: str
+    surgery_date: str
+    ban_snapshot_hash: str
+    ban_policy_version: str
+    fusion_config_digest: str
+    ood_rejected: bool
+    approved_count: int
+    blocked_count: int
+    receipt_path: str
+    receipt_sha256: str
+    payload: dict[str, Any]
+    dispatched_utc: str
+
+
+@dataclass(frozen=True)
 class SterileDispatchEntry:
     """绑定停售黑名单版本哈希与融合配置摘要的单次无菌配包台账记录。"""
 

@@ -15,8 +15,12 @@ ENDPOINTS_SPEC: tuple[dict[str, str], ...] = (
     {"method": "GET", "path": "/routes", "desc": "列出全部配包检索与禁售联动 API 路由"},
     {"method": "GET", "path": "/v1/bans", "desc": "查看当前生效的注册证停售快照与重叠冲突"},
     {"method": "POST", "path": "/v1/bans", "desc": "发布新版注册证停售黑名单规则集"},
-    {"method": "POST", "path": "/v1/dispatch", "desc": "单条或批量手术申请单接单、多路召回、停售拦截与配包留痕"},
+    {"method": "POST", "path": "/v1/dispatch", "desc": "单条或批量手术申请单接单、多路召回、停售拦截与配包留痕（幂等）"},
     {"method": "GET", "path": "/v1/ledger", "desc": "查询历史无菌配包台账与原子 JSON 凭证完整性审计"},
+    {"method": "GET", "path": "/v1/tray-pool", "desc": "查询灭菌周转窗内复用托盘档期占用与可用名额"},
+    {"method": "POST", "path": "/v1/cancellations", "desc": "术前撤单释盘：原凭证留存标释放态，名额回归排台"},
+    {"method": "POST", "path": "/v1/emergency-rulings", "desc": "急诊开台前裁定收回择期占用或急诊改配并留可核验凭证"},
+    {"method": "GET", "path": "/v1/emergency-rulings", "desc": "查询急诊裁定记录与凭证核验结果"},
 )
 
 
@@ -96,6 +100,59 @@ class KitRecallRequestHandler(BaseHTTPRequestHandler):
         )
         return HTTPStatus.OK, {"snapshot": summary}
 
+    def _handle_get_tray_pool(self, params: dict[str, list[str]]) -> tuple[int, dict[str, Any]]:
+        window_key = params.get("window_key", [None])[0]
+        tray_group = params.get("tray_group", [None])[0]
+        return HTTPStatus.OK, self.server.workflow.tray_pool_status(
+            window_key=window_key,
+            tray_group=tray_group,
+        )
+
+    def _handle_get_emergency_rulings(self, params: dict[str, list[str]]) -> tuple[int, dict[str, Any]]:
+        ruling_id = params.get("ruling_id", [None])[0]
+        if ruling_id:
+            ruling = self.server.workflow.tray_pool.find_ruling(ruling_id)
+            if ruling is None:
+                return HTTPStatus.NOT_FOUND, {"error": f"RULING_NOT_FOUND:{ruling_id}"}
+            return HTTPStatus.OK, {
+                "ruling": ruling.to_dict(),
+                "verification": self.server.workflow.tray_pool.verify_ruling(ruling_id).to_dict(),
+            }
+        limit = int(params.get("limit", ["30"])[0])
+        rulings = self.server.workflow.tray_pool.list_rulings(limit=limit)
+        return HTTPStatus.OK, {"rulings": [item.to_dict() for item in rulings]}
+
+    def _handle_post_cancellations(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        dispatch_id = body.get("dispatch_id")
+        order_id = body.get("order_id")
+        if not dispatch_id and not order_id:
+            raise ValueError("PROVIDE_DISPATCH_ID_OR_ORDER_ID")
+        result = self.server.workflow.cancel_dispatch(
+            dispatch_id=str(dispatch_id) if dispatch_id else None,
+            order_id=str(order_id) if order_id else None,
+            reason=str(body.get("reason") or ""),
+            cancelled_by=str(body.get("cancelled_by") or "or_scheduler"),
+        )
+        return HTTPStatus.OK, result
+
+    def _handle_post_emergency_rulings(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        emergency_order_id = str(body.get("emergency_order_id") or "").strip()
+        tray_group = str(body.get("tray_group") or "").strip()
+        window_key = str(body.get("window_key") or "").strip()
+        if not emergency_order_id or not tray_group or not window_key:
+            raise ValueError("EMERGENCY_RULING_FIELDS_REQUIRED")
+        voucher = body.get("cancellation_voucher")
+        result = self.server.workflow.adjudicate_emergency(
+            emergency_order_id=emergency_order_id,
+            tray_group=tray_group,
+            window_key=window_key,
+            elective_dispatch_id=(
+                str(body["elective_dispatch_id"]) if body.get("elective_dispatch_id") else None
+            ),
+            cancellation_voucher=voucher if isinstance(voucher, dict) else None,
+        )
+        return HTTPStatus.OK, result
+
     def _handle_post_dispatch(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         packer = str(body.get("packer_name") or "api_packer")
         if isinstance(body.get("orders"), list):
@@ -126,6 +183,8 @@ class KitRecallRequestHandler(BaseHTTPRequestHandler):
             "/routes": self._handle_get_routes,
             "/v1/bans": self._handle_get_bans,
             "/v1/ledger": self._handle_get_ledger,
+            "/v1/tray-pool": self._handle_get_tray_pool,
+            "/v1/emergency-rulings": self._handle_get_emergency_rulings,
         }
         handler = get_table.get(route)
         if handler is None:
@@ -143,6 +202,8 @@ class KitRecallRequestHandler(BaseHTTPRequestHandler):
         post_table: dict[str, Callable[[dict[str, Any]], tuple[int, dict[str, Any]]]] = {
             "/v1/bans": self._handle_post_bans,
             "/v1/dispatch": self._handle_post_dispatch,
+            "/v1/cancellations": self._handle_post_cancellations,
+            "/v1/emergency-rulings": self._handle_post_emergency_rulings,
         }
         handler = post_table.get(route)
         if handler is None:

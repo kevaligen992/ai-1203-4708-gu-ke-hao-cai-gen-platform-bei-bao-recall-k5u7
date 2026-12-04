@@ -12,7 +12,8 @@
 - **历史跟台共现召回（M4）**：基于逆倾向加权（IPS）纠偏历史展示位置偏差，并通过动态长度掩码确保单条与混合长度批次推理结果严格一致。
 - **注册证停售与效期强拦截（M5）**：以显式优先级与版本规则裁决多条冲突停售规则，按左闭右开区间检测生效时间窗重叠，并叠加无菌效期安全缓冲校验。
 - **多路融合、置信度校准与 OOD 拒识（M6）**：采用 RRF 与分位数秩融合消除异构通道量纲差异，施加停售硬拦截，通过温度缩放降低校准误差（ECE），对罕见未见部位执行显式 OOD 拒识。
-- **无菌配包留痕与防篡改台账（M7）**：在 SQLite WAL 持久化台账并绑定 `ban_snapshot_hash`，同步原子写出 JSON 配包凭证与 SHA-256 摘要，支持逐条核验篡改。
+- **无菌配包留痕与防篡改台账（M7）**：在 SQLite WAL 持久化台账并绑定 `ban_snapshot_hash`，同步原子写出 JSON 配包凭证与 SHA-256 摘要，支持逐条核验篡改；派单按 `order_id` + 计划指纹幂等，同单超时重发或批表重复导入不重复落账。
+- **复用托盘档期与急诊裁定（M8）**：同日灭菌周转窗内按可周转套数约束托盘锁台，并发争抢不超发；术前撤单释盘原凭证原样留存并标释放态、名额回归排台；急诊开台前依据撤单凭证完整性与实物交接状态裁定收回择期占用或急诊改配，裁定凭证可独立核验。
 
 ## 目录结构
 
@@ -24,7 +25,8 @@
 ├── requirements.txt
 ├── configs/
 │   ├── ban_policy.json
-│   └── fusion_calibration.json
+│   ├── fusion_calibration.json
+│   └── tray_pool.json
 ├── docs/
 │   ├── DEPTH.md
 │   └── SPEC.md
@@ -46,7 +48,8 @@
 │   ├── case_history_recall/
 │   ├── license_ban_enforcer/
 │   ├── kit_rank_fuser/
-│   └── sterile_dispatch_log/
+│   ├── sterile_dispatch_log/
+│   └── tray_pool_scheduler/
 └── tests/
     ├── test_surgery_order_intake.py
     ├── test_implant_spec_recall.py
@@ -55,6 +58,7 @@
     ├── test_license_ban_enforcer.py
     ├── test_kit_rank_fuser.py
     ├── test_sterile_dispatch_log.py
+    ├── test_tray_pool_scheduler.py
     └── test_e2e_workflow.py
 ```
 
@@ -92,6 +96,26 @@ PYTHONPATH=src python3 -m surgical_kit_recall \
   --vault-db /tmp/kit_demo.sqlite3 \
   --export-dir /tmp/kit_receipts \
   audit-ledger --limit 20
+
+# 查询灭菌周转窗内复用托盘档期占用与可用名额
+PYTHONPATH=src python3 -m surgical_kit_recall \
+  --vault-db /tmp/kit_demo.sqlite3 \
+  --export-dir /tmp/kit_receipts \
+  tray-pool-status --window-key 2026-12-03 --tray-group TRAY-FEMUR-LCP
+
+# 术前撤单释盘：原凭证原样留存标释放态，名额回归排台
+PYTHONPATH=src python3 -m surgical_kit_recall \
+  --vault-db /tmp/kit_demo.sqlite3 \
+  --export-dir /tmp/kit_receipts \
+  cancel-dispatch --order-id 004202 --reason 患者术前评估未通过
+
+# 急诊开台前裁定：收回择期占用或急诊改配，并输出可核验裁定凭证
+PYTHONPATH=src python3 -m surgical_kit_recall \
+  --vault-db /tmp/kit_demo.sqlite3 \
+  --export-dir /tmp/kit_receipts \
+  adjudicate-emergency --emergency-order-id 00E901 \
+  --tray-group TRAY-TIBIA-PLT --window-key 2026-12-03 \
+  --voucher-json /path/to/cancellation_voucher.json
 ```
 
 ### 3. 启动 HTTP API 服务
@@ -113,8 +137,12 @@ PYTHONPATH=src python3 -m surgical_kit_recall \
 | `GET` | `/routes` | 返回全部已注册 HTTP 路由清单 |
 | `GET` | `/v1/bans` | 查看当前生效的注册证停售快照、规则明细与重叠冲突 |
 | `POST` | `/v1/bans` | 发布新版注册证停售规则集并触发图谱缓存失效 |
-| `POST` | `/v1/dispatch` | 提交单条或批量手术申请单，返回配包结果、拦截证据与凭证路径 |
+| `POST` | `/v1/dispatch` | 提交单条或批量手术申请单，返回配包结果、拦截证据与凭证路径（同单幂等） |
 | `GET` | `/v1/ledger` | 查询历史无菌配包台账与原子凭证完整性审计摘要 |
+| `GET` | `/v1/tray-pool` | 查询灭菌周转窗内复用托盘档期占用、可周转套数与可用名额 |
+| `POST` | `/v1/cancellations` | 术前撤单释盘：原凭证原样留存标释放态，名额回归排台 |
+| `POST` | `/v1/emergency-rulings` | 急诊开台前裁定收回择期占用或急诊改配，输出可核验裁定凭证 |
+| `GET` | `/v1/emergency-rulings` | 查询急诊裁定记录与裁定凭证核验结果 |
 
 ## 相关文档
 

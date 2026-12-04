@@ -1,0 +1,9 @@
+{
+  "pool_version": "tray-pool-2026r1",
+  "default_turnover_sets": 1,
+  "tray_groups": {
+    "TRAY-FEMUR-LCP": { "turnover_sets": 2 },
+    "TRAY-TIBIA-PLT": { "turnover_sets": 1 },
+    "TRAY-SPINE-PED": { "turnover_sets": 3 }
+  }
+}
